@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 UK = ZoneInfo("Europe/London")
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("DESK_CONFIG", os.path.join(HERE, "bcbdesk_config.yaml"))
@@ -425,6 +425,25 @@ class CTrader:
             return float((ev.get("deal") or {}).get("executionPrice") or 0) or None
         finally:
             ws.close()
+
+    def desk_positions(self):
+        """Full details of positions this desk opened (label BCBDesk) on its gold symbol."""
+        ws = self.session()
+        try:
+            sym = self._symbol(ws)
+            res = self._call(ws, 2124, {"ctidTraderAccountId": self.account_id}, {2125: None})
+        finally:
+            ws.close()
+        out = []
+        for p in res.get("position", []):
+            td = p.get("tradeData") or {}
+            if int(td.get("symbolId", -1)) != sym["id"] or td.get("label") != "BCBDesk":
+                continue
+            out.append({"positionId": int(p["positionId"]), "side": "BUY" if td.get("tradeSide") in (1, "BUY") else "SELL",
+                        "volume": int(td.get("volume", 0)), "size": int(td.get("volume", 0)) / sym["lotSize"],
+                        "price": float(p.get("price", 0)), "stop": p.get("stopLoss"),
+                        "opened": td.get("openTimestamp"), "spread_bet": sym.get("spread_bet")})
+        return out
 
     def open_positions(self):
         ws = self.session()
@@ -870,7 +889,43 @@ def daily_report(cfg, con, now):
     return text
 
 
+def adopt_open(cfg, con, now):
+    """If the ledger was wiped (restart with no storage), pick the desk's own open cTrader trade back up."""
+    bk = broker(cfg)
+    if bk is None or open_trade(con):
+        return None
+    try:
+        found = bk.desk_positions()
+    except Exception as exc:
+        print("[adopt] could not check cTrader:", exc)
+        return None
+    if not found:
+        return None
+    p = max(found, key=lambda x: x["opened"] or 0)
+    gbpusd = cfg.get("gbpusd_estimate", 1.27)
+    lots = p["size"] * gbpusd / cfg["oz_per_lot"] if p["spread_bet"] else p["size"]
+    stop = float(p["stop"]) if p["stop"] else None
+    risk = abs(p["price"] - stop) * lots * cfg["oz_per_lot"] / gbpusd if stop else 0
+    opened = datetime.fromtimestamp(p["opened"] / 1000, timezone.utc) if p["opened"] else now
+    con.execute(
+        "INSERT INTO trades(opened, uk_day, side, entry, stop, target, lots, risk_gbp, status, reason, gbpusd,"
+        " broker_pos, volume, confirmed) VALUES (?,?,?,?,?,NULL,?,?, 'OPEN', ?, ?, ?, ?, 1)",
+        (opened.isoformat(), uk_day(opened), p["side"], round(p["price"], 2), stop, round(lots, 4), round(risk, 2),
+         "picked back up from cTrader after a restart", gbpusd, p["positionId"], p["volume"]))
+    con.commit()
+    if opened.astimezone(UK).date() < now.astimezone(UK).date():
+        set_state(con, "carry_pos", p["positionId"])  # an older trade rides until the next swing flip
+    journal(con, "Pilot", "ADOPTED", p, now)
+    send_telegram(f"Desk restarted and found its open {p['side']} on cTrader (position {p['positionId']}, "
+                  f"{p['size']:g} {'£/pt' if p['spread_bet'] else 'lots'} @ {p['price']}). Managing it again.")
+    return p
+
+
 def watchdog_once(cfg, con, now):
+    if now.timestamp() - (get_state(con, "adopt_checked") or 0) > 600:
+        set_state(con, "adopt_checked", now.timestamp())
+        with LOCK:
+            adopt_open(cfg, con, now)
     with LOCK:
         local = now.astimezone(UK)
         trade = open_trade(con)
