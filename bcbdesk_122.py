@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-VERSION = "1.6.4"
+VERSION = "1.8.0"
 UK = ZoneInfo("Europe/London")
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("DESK_CONFIG", os.path.join(HERE, "bcbdesk_config.yaml"))
@@ -124,6 +124,38 @@ def uk_day(now):
 def _minutes(hhmm):
     h, m = hhmm.split(":")
     return int(h) * 60 + int(m)
+
+
+def entry_mode(cfg):
+    m = str(cfg.get("entry_mode", "5_15")).upper().replace("_", "").replace(" ", "")
+    return {"240": "4H", "4H": "4H", "30": "30M", "30M": "30M", "30MIN": "30M"}.get(m, m)
+
+
+def four_hour(cfg):
+    return entry_mode(cfg) == "4H"
+
+
+def flip_mode(cfg):
+    """4H and 30M: enter on one timeframe's swing flip, at 50% margin."""
+    return entry_mode(cfg) in ("4H", "30M")
+
+
+def tp_usd(cfg, lots=None, gbpusd=1.27):
+    """30M mode banks a fixed amount per trade: take_profit_gbp (default £200), turned into a $ move
+    for this trade's size. Set take_profit_usd instead for a fixed $ move."""
+    if entry_mode(cfg) != "30M":
+        return 0.0
+    if cfg.get("take_profit_usd"):
+        return float(cfg["take_profit_usd"])
+    gbp = float(cfg.get("take_profit_gbp", 200) or 0)
+    if not gbp or not lots:
+        return 0.0
+    per_dollar = lots * cfg["oz_per_lot"] / gbpusd
+    return round(gbp / per_dollar, 2)
+
+
+def acct_tag(cfg):
+    return "DEMO" if str(cfg.get("broker", "")).upper() == "CTRADER" else "PAPER"
 
 
 def in_session(cfg, now):
@@ -390,7 +422,7 @@ class CTrader:
             raise CTraderError(f"size {vol / sym['lotSize']:g} {word} is above the max ({cap:.2f}) - refused")
         return vol
 
-    def open_market(self, side, lots, stop_distance, max_lots=3.0, gbpusd=1.27, oz_per_lot=100):
+    def open_market(self, side, lots, stop_distance, max_lots=3.0, gbpusd=1.27, oz_per_lot=100, tp_distance=0):
         if stop_distance <= 0:
             raise CTraderError("no valid stop distance - refused")
         ws = self.session()
@@ -400,6 +432,8 @@ class CTrader:
             req = {"ctidTraderAccountId": self.account_id, "symbolId": sym["id"], "orderType": 1,
                    "tradeSide": 1 if side == "BUY" else 2, "volume": vol,
                    "relativeStopLoss": int(round(stop_distance * 100000)), "label": "BCBDesk"}
+            if tp_distance and tp_distance > 0:
+                req["relativeTakeProfit"] = int(round(tp_distance * 100000))
             ev = self._call(ws, 2106, req, {2126: lambda p: p.get("executionType") == 3 and p.get("position")})
             pos, deal = ev["position"], ev.get("deal", {})
             price = deal.get("executionPrice") or pos.get("price")
@@ -559,7 +593,10 @@ def shield(card, cfg, con, now):
     pnl = day_pnl(con, now)
     if pnl <= -start * cfg["daily_loss_limit_pct"] / 100:
         return block("Daily loss limit reached")
-    if pnl >= start * cfg["daily_profit_target_pct"] / 100:
+    if entry_mode(cfg) == "30M":
+        if pnl >= float(cfg.get("daily_profit_gbp", 500)):
+            return block(f"Daily target £{cfg.get('daily_profit_gbp', 500)} already banked")
+    elif pnl >= start * cfg["daily_profit_target_pct"] / 100 and not four_hour(cfg):
         return block("Daily profit target already hit")
     if losses_in_a_row(con, now) >= cfg["max_losses_in_a_row"]:
         return block(f"{cfg['max_losses_in_a_row']} losses in a row")
@@ -569,7 +606,7 @@ def shield(card, cfg, con, now):
     last_tick = get_state(con, "last_tick_ts")
     if last_tick is None or now.timestamp() - last_tick > cfg["feed_max_age_seconds"]:
         return block("Price feed is stale or missing")
-    if not card.get("session"):
+    if not card.get("session") and not four_hour(cfg):
         return block("Outside allowed sessions")
     if GRADES[card["grade"]] < GRADES[cfg["min_grade"]]:
         return block(f"Grade {card['grade']} below minimum {cfg['min_grade']}")
@@ -578,7 +615,8 @@ def shield(card, cfg, con, now):
     mode = str(cfg.get("sizing_mode", "MARGIN")).upper()
     if mode == "MARGIN":
         # use a fixed share of the account as margin, with the broker's leverage
-        margin_gbp = bal * cfg.get("margin_use_pct", 75) / 100
+        pct = cfg.get("margin_use_pct_4h", 50) if flip_mode(cfg) else cfg.get("margin_use_pct", 75)
+        margin_gbp = bal * pct / 100
         notional_usd = margin_gbp * cfg.get("leverage", 20) * card["gbpusd"]
         lots_raw = notional_usd / (card["entry"] * cfg["oz_per_lot"])
     else:
@@ -627,7 +665,8 @@ def pilot(card, approval, cfg, con, now):
         try:
             stop_dist = abs(last - card["stop"])
             res = bk.open_market(card["side"], approval["lots"], stop_dist, cfg.get("max_lots", 3.0),
-                                 card["gbpusd"], cfg["oz_per_lot"])
+                                 card["gbpusd"], cfg["oz_per_lot"],
+                                 tp_usd(cfg, approval["lots"], card["gbpusd"]))
         except Exception as exc:
             send_telegram(f"cTrader order FAILED ({card['side']} {approval['lots']} lots): {exc}")
             return {"result": "REFUSED", "reason": f"cTrader: {exc}"}
@@ -637,6 +676,9 @@ def pilot(card, approval, cfg, con, now):
                       f"filled @ {fill}")
     else:
         fill = last + direction * (cfg["spread_usd_estimate"] + cfg["slippage_usd_estimate"])
+    tp = tp_usd(cfg, approval["lots"], card["gbpusd"])
+    if tp:
+        card["target"] = round(fill + direction * tp, 2)
     cur = con.execute(
         "INSERT INTO trades(opened, uk_day, side, entry, stop, target, lots, risk_gbp, status, reason, gbpusd,"
         " broker_pos, volume) VALUES (?,?,?,?,?,?,?,?, 'OPEN', ?, ?, ?, ?)",
@@ -693,7 +735,7 @@ def close_trade(con, cfg, trade, exit_price, why, now, already_closed=False):
     con.commit()
     journal(con, "Pilot", "CLOSE", {"id": trade["id"], "why": why, "exit": exit_price,
                                      "pnl_gbp": pnl_gbp, "r": r}, now)
-    send_telegram(f"PAPER {trade['side']} closed ({why}) at {exit_price:.2f}: "
+    send_telegram(f"{acct_tag(cfg)} {trade['side']} closed ({why}) at {exit_price:.2f}: "
                   f"{'+' if pnl_gbp >= 0 else '-'}£{abs(pnl_gbp):.2f} ({r:+.2f}R). "
                   f"Day: £{day_pnl(con, now):+.2f}. Balance £{balance(con, cfg):,.2f}")
     # Shield checks after every close
@@ -702,7 +744,10 @@ def close_trade(con, cfg, trade, exit_price, why, now, already_closed=False):
         stop_all(con, cfg, now, f"{cfg['max_losses_in_a_row']} losses in a row")
     elif day_pnl(con, now) <= -start * cfg["daily_loss_limit_pct"] / 100:
         stop_all(con, cfg, now, "daily loss limit hit")
-    elif day_pnl(con, now) >= start * cfg["daily_profit_target_pct"] / 100:
+    elif entry_mode(cfg) == "30M" and day_pnl(con, now) >= float(cfg.get("daily_profit_gbp", 500)):
+        stop_all(con, cfg, now, f"+£{cfg.get('daily_profit_gbp', 500)} day target banked")
+    elif entry_mode(cfg) != "30M" and day_pnl(con, now) >= start * cfg["daily_profit_target_pct"] / 100 \
+            and not four_hour(cfg):
         stop_all(con, cfg, now, f"+{cfg['daily_profit_target_pct']}% target banked")
     elif why == "target" and cfg.get("stop_after_target_win"):
         stop_all(con, cfg, now, "full 3R winner banked")
@@ -723,8 +768,9 @@ def open_new(card, cfg, con, now, result, confirmed, tag):
     if fill.get("trade_id"):
         con.execute("UPDATE trades SET confirmed=? WHERE id=?", (1 if confirmed else 0, fill["trade_id"]))
         con.commit()
-        send_telegram(f"PAPER {card['side']} XAUUSD {decision['lots']} lots @ {fill.get('fill')} | "
-                      f"stop {card['stop']} | {tag} | loss if stopped £{decision['risk_gbp']}\n{card['reason']}")
+        send_telegram(f"{acct_tag(cfg)} {card['side']} XAUUSD {decision['lots']} lots @ {fill.get('fill')} | "
+                      f"stop {card['stop']} | target {card['target'] or 'next flip'} | {tag} | "
+                      f"loss if stopped £{decision['risk_gbp']}\n{card['reason']}")
     return result
 
 
@@ -793,6 +839,8 @@ def handle_alert(alert, cfg, con, now, tf="15"):
         result = {"scout": card, "shield": None, "pilot": None}
         if card["status"] != "SETUP":
             return result
+        if flip_mode(cfg):
+            return four_hour_flip(card, tf, cfg, con, now, result)
         if str(cfg.get("entry_mode", "5_15")).replace("_", "") == "515":
             return five_fifteen(card, tf, cfg, con, now, result)
         if tf != "15":
@@ -809,12 +857,57 @@ def handle_alert(alert, cfg, con, now, tf="15"):
             fill = pilot(card, decision, cfg, con, now)
             journal(con, "Pilot", fill["result"], fill, now)
             result["pilot"] = fill
-            send_telegram(f"PAPER {card['side']} XAUUSD {decision['lots']} lots @ {fill.get('fill')} | "
+            send_telegram(f"{acct_tag(cfg)} {card['side']} XAUUSD {decision['lots']} lots @ {fill.get('fill')} | "
                           f"stop {card['stop']} | target {card['target'] or 'next flip'} | risk £{decision['risk_gbp']}\n"
                           f"{card['reason']}")
         elif card["grade"] == "A":
             send_telegram(f"A-grade {card['side']} setup BLOCKED by Shield: {decision['reason']}")
         return result
+
+
+def four_hour_flip(card, tf, cfg, con, now, result):
+    """4H mode: get in on a 4-hour swing flip, hold (days if need be) until the 4-hour flips back."""
+    want = "240" if four_hour(cfg) else "30"
+    if tf != want:
+        result["note"] = f"{tf}m alert ignored - desk is in {entry_mode(cfg)} mode"
+        return result
+    trade = open_trade(con)
+    if trade and trade["side"] == card["side"]:
+        result["note"] = "already in this direction - holding"
+        return result
+    if trade:
+        last = get_state(con, "last_price") or card["entry"]
+        status, _ = close_trade(con, cfg, trade, last, "4H flipped", now)
+        result["closed"] = status
+        if status == "OPEN":
+            return result  # couldn't close it - don't stack a second trade on top
+    return open_new(card, cfg, con, now, result, True, f"{entry_mode(cfg)} flip")
+
+
+def join_now(side, stop, cfg, con, now):
+    """Open in the current 4H direction straight away, without waiting for the next flip."""
+    with LOCK:
+        last = get_state(con, "last_price")
+        if not last:
+            return {"ok": False, "error": "no live price yet - is the TradingView price feed running?"}
+        trade = open_trade(con)
+        if trade and trade["side"] == side:
+            return {"ok": False, "error": f"already in a {side} - nothing to do"}
+        alert = {"symbol": cfg["market"], "side": side, "price": last, "stop": stop, "time": now.isoformat(),
+                 "trend_4h": "UP" if side == "BUY" else "DOWN", "atr": 1, "level_distance": 0}
+        card = scout(alert, cfg, now)
+        journal(con, "Scout 4H", "JOIN " + card["status"], card, now)
+        if card["status"] != "SETUP":
+            return {"ok": False, "error": card.get("reason")}
+        card["reason"] = f"{side}: joined the current 4H direction by hand"
+        result = {"scout": card, "shield": None, "pilot": None}
+        if trade:
+            status, _ = close_trade(con, cfg, trade, last, "joined other way", now)
+            if status == "OPEN":
+                return {"ok": False, "error": "could not close the open trade first"}
+        out = open_new(card, cfg, con, now, result, True, "4H join")
+        out["ok"] = bool(out.get("pilot") and out["pilot"].get("trade_id"))
+        return out
 
 
 def handle_tick(tick, cfg, con, now):
@@ -952,7 +1045,7 @@ def watchdog_once(cfg, con, now):
         trade = open_trade(con)
         last = get_state(con, "last_price")
         retry_at = get_state(con, "close_retry_at") or 0
-        if trade and last and local.hour * 60 + local.minute >= _minutes(cfg["flat_by"]) \
+        if trade and last and not four_hour(cfg) and local.hour * 60 + local.minute >= _minutes(cfg["flat_by"]) \
                 and now.timestamp() >= retry_at and trade["broker_pos"] != get_state(con, "carry_pos"):
             close_trade(con, cfg, trade, last, "flat by close", now)
         last_tick = get_state(con, "last_tick_ts")
@@ -1006,6 +1099,26 @@ class Handler(BaseHTTPRequestHandler):
                                   f" on {sym['name']}")
             out["variable_names_seen"] = seen or "none containing CTRADER"
             return self._reply(200, out)
+        if self.path.startswith("/join"):
+            from urllib.parse import urlparse, parse_qs
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            secret = os.environ.get("WEBHOOK_SECRET")
+            if not secret or q.get("key") != secret:
+                return self._reply(403, {"ok": False, "error": "wrong key - use the same secret as TradingView"})
+            cfg, now = load_config(), datetime.now(timezone.utc)
+            if not four_hour(cfg):
+                return self._reply(400, {"ok": False, "error": "join only works in 4H mode (entry_mode: 4H in the config)"})
+            side = str(q.get("side", "")).upper()
+            try:
+                stop = float(q.get("stop", ""))
+            except ValueError:
+                return self._reply(400, {"ok": False, "error": "add &stop= with the 4H swing price, e.g. &stop=3650"})
+            if side not in ("BUY", "SELL"):
+                return self._reply(400, {"ok": False, "error": "side must be BUY or SELL"})
+            try:
+                return self._reply(200, join_now(side, stop, cfg, self.con, now))
+            except Exception as exc:
+                return self._reply(500, {"ok": False, "error": str(exc)})
         if self.path == "/health":
             return self._reply(200, {"ok": True, "version": VERSION})
         if self.path == "/status":
@@ -1063,6 +1176,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path == "/alert":
                 return self._reply(200, handle_alert(payload, cfg, self.con, now, tf="15"))
+            if self.path == "/alert30":
+                return self._reply(200, handle_alert(payload, cfg, self.con, now, tf="30"))
+            if self.path == "/alert4h":
+                return self._reply(200, handle_alert(payload, cfg, self.con, now, tf="240"))
             if self.path == "/alert5":
                 return self._reply(200, handle_alert(payload, cfg, self.con, now, tf="5"))
             if self.path == "/tick":
