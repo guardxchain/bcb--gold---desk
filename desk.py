@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 UK = ZoneInfo("Europe/London")
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("DESK_CONFIG", os.path.join(HERE, "bcbdesk_config.yaml"))
@@ -921,7 +921,28 @@ def adopt_open(cfg, con, now):
     return p
 
 
+def sync_closed(cfg, con, now):
+    """If the desk's trade was closed in cTrader (by hand, or by the stop), close it in the ledger too."""
+    trade = open_trade(con)
+    bk = broker(cfg)
+    if not trade or bk is None or not trade["broker_pos"]:
+        return None
+    try:
+        still = int(trade["broker_pos"]) in bk.open_positions()
+    except Exception as exc:
+        print("[sync] could not check cTrader:", exc)
+        return None
+    if still:
+        return None
+    last = get_state(con, "last_price") or trade["entry"]
+    return close_trade(con, cfg, trade, last, "closed in cTrader", now, already_closed=True)
+
+
 def watchdog_once(cfg, con, now):
+    if now.timestamp() - (get_state(con, "sync_checked") or 0) > 120:
+        set_state(con, "sync_checked", now.timestamp())
+        with LOCK:
+            sync_closed(cfg, con, now)
     if now.timestamp() - (get_state(con, "adopt_checked") or 0) > 600:
         set_state(con, "adopt_checked", now.timestamp())
         with LOCK:
