@@ -10,7 +10,7 @@ london_hours: "07:00-16:30"    # UK time
 newyork_hours: "13:30-21:00"   # UK time
 flat_by: "21:45"               # UK time - any open trade is closed, nothing held overnight
 min_grade: C                   # C = take every swing flip (A or B = pickier)
-
+entry_mode: "30M"
 mode: PAPER 
 broker: CTRADER
 live_trading: false            # only becomes true after you type "go live"
