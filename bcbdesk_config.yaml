@@ -10,7 +10,7 @@ london_hours: "07:00-16:30"    # UK time
 newyork_hours: "13:30-21:00"   # UK time
 flat_by: "21:45"               # UK time - any open trade is closed, nothing held overnight
 min_grade: C                   # C = take every swing flip (A or B = pickier)
-entry_mode: "30M"
+entry_mode: "LQ"                 # LQ = trade the BCB Liquidity Levels reversals on 5m (was "30M")
 mode: PAPER 
 broker: CTRADER
 live_trading: false            # only becomes true after you type "go live"
@@ -35,3 +35,12 @@ feed_max_age_seconds: 360      # Shield blocks if the last price tick is older t
 feed_dead_warn_seconds: 180    # Telegram warning if prices stop arriving in a session
 
 daily_report_time: "21:30"     # UK time
+
+# ---- LQ mode (BCB Liquidity Levels on the 5m, alert -> /liquidity)
+daily_profit_gbp: 500          # stop for the day once +£500 is banked
+margin_use_pct_4h: 50          # LQ uses 50% of the balance as margin (same as 30M/4H)
+lq_stop_buffer_atr: 0.5        # stop goes this far past the signal candle's wick (x 5m ATR)
+lq_min_stop_buffer_usd: 0.5    # ...but never closer than $0.50 past the wick
+lq_trade_fresh: true           # also trade fresh lows/highs that hold (the "F" marks)
+lq_strong_only: false          # true = only trade the "LQ" strong-pool sweeps
+lq_breakeven_at_next_line: true  # stop to break-even once price reaches the next line, then let it run
