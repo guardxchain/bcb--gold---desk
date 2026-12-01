@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 UK = ZoneInfo("Europe/London")
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("DESK_CONFIG", os.path.join(HERE, "bcbdesk_config.yaml"))
@@ -129,6 +129,11 @@ def _minutes(hhmm):
 def entry_mode(cfg):
     m = str(cfg.get("entry_mode", "5_15")).upper().replace("_", "").replace(" ", "")
     return {"240": "4H", "4H": "4H", "30": "30M", "30M": "30M", "30MIN": "30M"}.get(m, m)
+
+
+def lq_mode(cfg):
+    """LQ mode: trade the BCB Liquidity Levels reversals on the 5m (line sweeps + fresh low/high rejections)."""
+    return entry_mode(cfg) == "LQ"
 
 
 def four_hour(cfg):
@@ -593,7 +598,7 @@ def shield(card, cfg, con, now):
     pnl = day_pnl(con, now)
     if pnl <= -start * cfg["daily_loss_limit_pct"] / 100:
         return block("Daily loss limit reached")
-    if entry_mode(cfg) == "30M":
+    if entry_mode(cfg) in ("30M", "LQ"):
         if pnl >= float(cfg.get("daily_profit_gbp", 500)):
             return block(f"Daily target £{cfg.get('daily_profit_gbp', 500)} already banked")
     elif pnl >= start * cfg["daily_profit_target_pct"] / 100 and not four_hour(cfg):
@@ -615,7 +620,7 @@ def shield(card, cfg, con, now):
     mode = str(cfg.get("sizing_mode", "MARGIN")).upper()
     if mode == "MARGIN":
         # use a fixed share of the account as margin, with the broker's leverage
-        pct = cfg.get("margin_use_pct_4h", 50) if flip_mode(cfg) else cfg.get("margin_use_pct", 75)
+        pct = cfg.get("margin_use_pct_4h", 50) if (flip_mode(cfg) or lq_mode(cfg)) else cfg.get("margin_use_pct", 75)
         margin_gbp = bal * pct / 100
         notional_usd = margin_gbp * cfg.get("leverage", 20) * card["gbpusd"]
         lots_raw = notional_usd / (card["entry"] * cfg["oz_per_lot"])
@@ -744,9 +749,9 @@ def close_trade(con, cfg, trade, exit_price, why, now, already_closed=False):
         stop_all(con, cfg, now, f"{cfg['max_losses_in_a_row']} losses in a row")
     elif day_pnl(con, now) <= -start * cfg["daily_loss_limit_pct"] / 100:
         stop_all(con, cfg, now, "daily loss limit hit")
-    elif entry_mode(cfg) == "30M" and day_pnl(con, now) >= float(cfg.get("daily_profit_gbp", 500)):
+    elif entry_mode(cfg) in ("30M", "LQ") and day_pnl(con, now) >= float(cfg.get("daily_profit_gbp", 500)):
         stop_all(con, cfg, now, f"+£{cfg.get('daily_profit_gbp', 500)} day target banked")
-    elif entry_mode(cfg) != "30M" and day_pnl(con, now) >= start * cfg["daily_profit_target_pct"] / 100 \
+    elif entry_mode(cfg) not in ("30M", "LQ") and day_pnl(con, now) >= start * cfg["daily_profit_target_pct"] / 100 \
             and not four_hour(cfg):
         stop_all(con, cfg, now, f"+{cfg['daily_profit_target_pct']}% target banked")
     elif why == "target" and cfg.get("stop_after_target_win"):
@@ -839,6 +844,9 @@ def handle_alert(alert, cfg, con, now, tf="15"):
         result = {"scout": card, "shield": None, "pilot": None}
         if card["status"] != "SETUP":
             return result
+        if lq_mode(cfg):
+            result["note"] = f"{tf}m swing alert ignored - desk is trading the liquidity lines (LQ mode)"
+            return result
         if flip_mode(cfg):
             return four_hour_flip(card, tf, cfg, con, now, result)
         if str(cfg.get("entry_mode", "5_15")).replace("_", "") == "515":
@@ -910,6 +918,123 @@ def join_now(side, stop, cfg, con, now):
         return out
 
 
+
+# ---------------------------------------------------------------- LQ mode (BCB Liquidity Levels, 5m)
+def lq_card(alert, cfg, now):
+    """Turn a BCB Liquidity Levels alert into a Scout card. Stop goes just past the wick."""
+    try:
+        sent = parse_time(alert["time"])
+        price = float(alert["price"])
+        wick = float(alert["wick"])
+        atr = float(alert.get("atr") or 0)
+    except (KeyError, ValueError, TypeError) as exc:
+        return {"status": "STALE", "reason": f"Liquidity alert missing/unreadable value ({exc})"}
+    age = (now - sent).total_seconds()
+    if age > cfg["alert_max_age_seconds"] or age < -30:
+        return {"status": "STALE", "reason": f"Alert is {int(age)}s old", "alert_time": sent.isoformat()}
+    side = str(alert.get("side", "")).upper()
+    if side not in ("BUY", "SELL") or str(alert.get("symbol", cfg["market"])).upper().replace("/", "") != cfg["market"]:
+        return {"status": "NO SETUP", "reason": "Wrong side or symbol"}
+    direction = 1 if side == "BUY" else -1
+    buf = max(float(cfg.get("lq_stop_buffer_atr", 0.3)) * atr, float(cfg.get("lq_min_stop_buffer_usd", 0.5)))
+    stop = wick - direction * buf
+    risk_usd = (price - stop) * direction
+    if risk_usd <= 0:
+        return {"status": "NO SETUP", "reason": "Stop is on the wrong side of the entry"}
+    kind = str(alert.get("type", "liquidity")).lower()
+    strong = str(alert.get("strong", "")).lower() == "true"
+    if kind == "fresh":
+        what, grade = ("fresh low held" if side == "BUY" else "fresh high rejected"), "C"
+    else:
+        what = ("swept liquidity below" if side == "BUY" else "swept liquidity above") + (" (strong pool)" if strong else "")
+        grade = "A" if strong else "B"
+    if kind == "fresh" and not cfg.get("lq_trade_fresh", True):
+        return {"status": "NO SETUP", "reason": "Fresh low/high signals switched off (lq_trade_fresh: false)"}
+    if kind != "fresh" and cfg.get("lq_strong_only") and not strong:
+        return {"status": "NO SETUP", "reason": "Only strong sweeps are traded (lq_strong_only: true)"}
+    session = in_session(cfg, now)
+    t1 = alert.get("target1")
+    lvl = alert.get("level")
+    return {"status": "SETUP", "side": side, "entry": round(price, 2), "stop": round(stop, 2), "target": None,
+            "risk_usd": round(risk_usd, 2), "grade": grade, "session": session,
+            "t1": float(t1) if t1 not in (None, "", "null") else None,
+            "reason": f"{side} {grade}: {what} at {lvl}, " + (f"{session} session" if session else "outside sessions")
+                      + (f", next line {t1}" if t1 not in (None, "", "null") else ""),
+            "alert_time": sent.isoformat(), "gbpusd": float(alert.get("gbpusd") or cfg["gbpusd_estimate"])}
+
+
+def lq_move_stop(cfg, con, trade, new_stop, why, now):
+    """Move the open trade's stop (in cTrader too). Only ever tightens it."""
+    better = new_stop > trade["stop"] if trade["side"] == "BUY" else new_stop < trade["stop"]
+    if not better:
+        return False
+    bk = broker(cfg) if trade["broker_pos"] else None
+    if bk is not None:
+        try:
+            bk.amend_stop(int(trade["broker_pos"]), new_stop)
+        except Exception as exc:
+            send_telegram(f"cTrader stop move FAILED ({exc}) - stop left at {trade['stop']}.")
+            return False
+    con.execute("UPDATE trades SET stop=? WHERE id=?", (round(new_stop, 2), trade["id"]))
+    con.commit()
+    journal(con, "Pilot", "STOP MOVED", {"reason": why, "stop": new_stop}, now)
+    send_telegram(f"{trade['side']} stop moved to {new_stop:.2f} - {why}.")
+    return True
+
+
+def handle_liquidity(alert, cfg, con, now):
+    """Reversal off a line (or a fresh low/high that holds) = get in. Same-way signal while in = hold and
+    tighten the stop to the new wick. Opposite signal = close and reverse. Breakouts through a line = keep holding."""
+    with LOCK:
+        key = "lq|" + "|".join(str(alert.get(k, "")) for k in ("type", "side", "time", "price"))
+        alert_id = hashlib.sha1(key.encode()).hexdigest()
+        try:
+            con.execute("INSERT INTO alerts VALUES (?,?)", (alert_id, now.isoformat()))
+            con.commit()
+        except sqlite3.IntegrityError:
+            journal(con, "Scout LQ", "DUPLICATE", {"alert_id": alert_id}, now)
+            return {"scout": {"status": "DUPLICATE"}}
+        if not lq_mode(cfg):
+            journal(con, "Scout LQ", "IGNORED", {"reason": "desk not in LQ mode (entry_mode: LQ in the config)"}, now)
+            return {"note": "liquidity alert ignored - desk not in LQ mode"}
+        card = lq_card(alert, cfg, now)
+        journal(con, "Scout LQ", card["status"], card, now)
+        result = {"scout": card, "shield": None, "pilot": None}
+        if card["status"] != "SETUP":
+            return result
+        trade = open_trade(con)
+        if trade and trade["side"] == card["side"]:
+            lq_move_stop(cfg, con, trade, card["stop"], "new same-way signal, stop tucked under its wick"
+                         if card["side"] == "BUY" else "new same-way signal, stop tucked over its wick", now)
+            result["note"] = "already in this direction - holding"
+            return result
+        if trade:
+            last = get_state(con, "last_price") or card["entry"]
+            status, _ = close_trade(con, cfg, trade, last, "liquidity reversal", now)
+            result["closed"] = status
+            if status == "OPEN":
+                return result
+        out = open_new(card, cfg, con, now, result, True, "5m liquidity")
+        tid = (out.get("pilot") or {}).get("trade_id")
+        if tid:
+            set_state(con, "lq_trade", {"id": tid, "t1": card.get("t1"), "be": False})
+        return out
+
+
+def lq_breakeven(cfg, con, trade, high, low, now):
+    """Once price reaches the next line, the stop goes to break-even - then it can run through the lines."""
+    if not lq_mode(cfg) or not cfg.get("lq_breakeven_at_next_line", True):
+        return
+    st = get_state(con, "lq_trade") or {}
+    if st.get("id") != trade["id"] or st.get("be") or not st.get("t1"):
+        return
+    reached = high >= st["t1"] if trade["side"] == "BUY" else low <= st["t1"]
+    if reached:
+        st["be"] = True
+        set_state(con, "lq_trade", st)
+        lq_move_stop(cfg, con, trade, trade["entry"], f"reached the next line {st['t1']}, stop to break-even", now)
+
+
 def handle_tick(tick, cfg, con, now):
     with LOCK:
         price = float(tick["price"])
@@ -923,6 +1048,10 @@ def handle_tick(tick, cfg, con, now):
             mkt = {"day": day, "open": price, "high": high, "low": low}
         mkt.update(high=max(mkt["high"], high), low=min(mkt["low"], low), last=price)
         set_state(con, "market_day", mkt)
+        trade = open_trade(con)
+        if not trade:
+            return {"ok": True}
+        lq_breakeven(cfg, con, trade, high, low, now)
         trade = open_trade(con)
         if not trade:
             return {"ok": True}
@@ -1182,6 +1311,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(200, handle_alert(payload, cfg, self.con, now, tf="240"))
             if self.path == "/alert5":
                 return self._reply(200, handle_alert(payload, cfg, self.con, now, tf="5"))
+            if self.path == "/liquidity":
+                return self._reply(200, handle_liquidity(payload, cfg, self.con, now))
             if self.path == "/tick":
                 return self._reply(200, handle_tick(payload, cfg, self.con, now))
         except Exception as exc:
