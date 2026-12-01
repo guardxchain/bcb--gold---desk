@@ -51,4 +51,4 @@ asia_edge_pct: 20              # at 7am, if gold is in the top/bottom 20% of the
 asia_last_entry: "19:00"       # otherwise wait for the first break of the Asia high/low until this time
 asia_target_x: 1.0             # target = 1 x the Asia range past the broken edge
 asia_exit: "21:00"             # close whatever is left at this time
-asia_risk_pct: 5               # risk per trade, % of balance (stop = other side of the Asia range)
+asia_risk_pct: 12              # risk per trade, % of balance (stop = other side of the Asia range)
