@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 UK = ZoneInfo("Europe/London")
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("DESK_CONFIG", os.path.join(HERE, "bcbdesk_config.yaml"))
@@ -134,6 +134,11 @@ def entry_mode(cfg):
 def lq_mode(cfg):
     """LQ mode: trade the BCB Liquidity Levels reversals on the 5m (line sweeps + fresh low/high rejections)."""
     return entry_mode(cfg) == "LQ"
+
+
+def asia_mode(cfg):
+    """ASIA mode: one trade a day off the Asia range (00:00-07:00 UK), held into New York."""
+    return entry_mode(cfg) == "ASIA"
 
 
 def four_hour(cfg):
@@ -617,7 +622,7 @@ def shield(card, cfg, con, now):
         return block(f"Grade {card['grade']} below minimum {cfg['min_grade']}")
 
     bal = balance(con, cfg)
-    mode = str(cfg.get("sizing_mode", "MARGIN")).upper()
+    mode = "RISK" if asia_mode(cfg) else str(cfg.get("sizing_mode", "MARGIN")).upper()
     if mode == "MARGIN":
         # use a fixed share of the account as margin, with the broker's leverage
         pct = cfg.get("margin_use_pct_4h", 50) if (flip_mode(cfg) or lq_mode(cfg)) else cfg.get("margin_use_pct", 75)
@@ -625,7 +630,8 @@ def shield(card, cfg, con, now):
         notional_usd = margin_gbp * cfg.get("leverage", 20) * card["gbpusd"]
         lots_raw = notional_usd / (card["entry"] * cfg["oz_per_lot"])
     else:
-        risk_gbp = bal * cfg["risk_per_trade_pct"] / 100
+        risk_pct = cfg.get("asia_risk_pct", 5) if asia_mode(cfg) else cfg["risk_per_trade_pct"]
+        risk_gbp = bal * risk_pct / 100
         lots_raw = (risk_gbp * card["gbpusd"]) / (card["risk_usd"] * cfg["oz_per_lot"])
     lots = int(lots_raw * 100) / 100  # round DOWN to 0.01
     if lots < 0.01:
@@ -844,6 +850,9 @@ def handle_alert(alert, cfg, con, now, tf="15"):
         result = {"scout": card, "shield": None, "pilot": None}
         if card["status"] != "SETUP":
             return result
+        if asia_mode(cfg):
+            result["note"] = f"{tf}m swing alert ignored - desk is in ASIA mode"
+            return result
         if lq_mode(cfg):
             result["note"] = f"{tf}m swing alert ignored - desk is trading the liquidity lines (LQ mode)"
             return result
@@ -1035,6 +1044,94 @@ def lq_breakeven(cfg, con, trade, high, low, now):
         lq_move_stop(cfg, con, trade, trade["entry"], f"reached the next line {st['t1']}, stop to break-even", now)
 
 
+
+# ---------------------------------------------------------------- ASIA mode (Asia range, 7am edge entry or first break)
+def asia_open(cfg, con, now, side, price, st, why):
+    hi, lo = st["hi"], st["lo"]
+    rng_ = hi - lo
+    edge = hi if side == "BUY" else lo
+    stop = lo if side == "BUY" else hi
+    direction = 1 if side == "BUY" else -1
+    tx = cfg.get("asia_target_x", 1.0)
+    target = round(edge + direction * float(tx) * rng_, 2) if tx not in (None, "", "none", 0) else None
+    risk_usd = (price - stop) * direction
+    st["done"] = True
+    set_state(con, "asia", st)
+    if risk_usd <= 0:
+        journal(con, "Scout ASIA", "NO SETUP", {"reason": "price already beyond the stop"}, now)
+        return None
+    card = {"status": "SETUP", "side": side, "entry": round(price, 2), "stop": round(stop, 2), "target": target,
+            "risk_usd": round(risk_usd, 2), "grade": "A", "session": in_session(cfg, now) or "London",
+            "reason": f"{side}: {why}. Asia range {lo:.2f}-{hi:.2f} (${rng_:.2f}), stop other side, "
+                      f"target {target}, close by {cfg.get('asia_exit', '21:00')}",
+            "alert_time": now.isoformat(), "gbpusd": float(cfg["gbpusd_estimate"])}
+    journal(con, "Scout ASIA", "SETUP", card, now)
+    return open_new(card, cfg, con, now, {"scout": card}, True, "Asia plan")
+
+
+def asia_tick(tick, cfg, con, now):
+    """Builds the Asia range from the 1-minute feed and fires the day's one trade."""
+    try:
+        bar = parse_time(tick["time"]) - timedelta(minutes=1)
+    except Exception:
+        bar = now - timedelta(minutes=1)
+    bar = bar.astimezone(UK)
+    if bar.weekday() >= 5:
+        return None
+    day, mins = bar.date().isoformat(), bar.hour * 60 + bar.minute
+    price, high, low = float(tick["price"]), float(tick.get("high", tick["price"])), float(tick.get("low", tick["price"]))
+    a_end = _minutes(cfg.get("asia_end", "07:00"))
+    st = get_state(con, "asia") or {}
+    if st.get("day") != day:
+        st = {"day": day, "hi": None, "lo": None, "first": mins, "bars": 0, "phase": "build", "done": False}
+    if mins < a_end:
+        st["hi"] = high if st["hi"] is None else max(st["hi"], high)
+        st["lo"] = low if st["lo"] is None else min(st["lo"], low)
+        st["bars"] += 1
+        set_state(con, "asia", st)
+        if mins < a_end - 1:
+            return None
+    if st["phase"] == "build":
+        st["phase"] = "armed"
+        if st["hi"] is None or st["first"] > 30 or st["bars"] < 300:
+            st["done"] = True
+            set_state(con, "asia", st)
+            send_telegram(f"Asia plan: no trade today - the Asia range is incomplete "
+                          f"(prices from {st['first'] // 60:02d}:{st['first'] % 60:02d}, {st['bars']} of 420 minutes).")
+            return None
+        hi, lo = st["hi"], st["lo"]
+        pos = (price - lo) / (hi - lo) if hi > lo else 0.5
+        edge = float(cfg.get("asia_edge_pct", 20)) / 100
+        set_state(con, "asia", st)
+        if open_trade(con) is not None:
+            st["done"] = True
+            set_state(con, "asia", st)
+            send_telegram("Asia plan: a trade is still open from before - no new Asia trade today.")
+            return None
+        if pos >= 1 - edge:
+            send_telegram(f"Asia range {lo:.2f}-{hi:.2f} (${hi - lo:.2f}). Gold at {price:.2f} = top {100 - pos * 100:.0f}% -> BUY now.")
+            return asia_open(cfg, con, now, "BUY", price, st, f"7am in the top {edge:.0%} of the Asia range")
+        if pos <= edge:
+            send_telegram(f"Asia range {lo:.2f}-{hi:.2f} (${hi - lo:.2f}). Gold at {price:.2f} = bottom {pos * 100:.0f}% -> SELL now.")
+            return asia_open(cfg, con, now, "SELL", price, st, f"7am in the bottom {edge:.0%} of the Asia range")
+        send_telegram(f"Asia range {lo:.2f}-{hi:.2f} (${hi - lo:.2f}). Gold at {price:.2f} ({pos * 100:.0f}% up the range) - "
+                      f"waiting for a break: BUY above {hi:.2f}, SELL below {lo:.2f}, until {cfg.get('asia_last_entry', '19:00')}.")
+        return None
+    if st.get("done") or mins < a_end or mins >= _minutes(cfg.get("asia_last_entry", "19:00")):
+        return None
+    hi, lo = st["hi"], st["lo"]
+    up, down = high > hi, low < lo
+    if up and down:
+        st["done"] = True
+        set_state(con, "asia", st)
+        return None
+    if up:
+        return asia_open(cfg, con, now, "BUY", price, st, "broke the Asia high")
+    if down:
+        return asia_open(cfg, con, now, "SELL", price, st, "broke the Asia low")
+    return None
+
+
 def handle_tick(tick, cfg, con, now):
     with LOCK:
         price = float(tick["price"])
@@ -1048,6 +1145,10 @@ def handle_tick(tick, cfg, con, now):
             mkt = {"day": day, "open": price, "high": high, "low": low}
         mkt.update(high=max(mkt["high"], high), low=min(mkt["low"], low), last=price)
         set_state(con, "market_day", mkt)
+        if asia_mode(cfg):
+            opened = asia_tick(tick, cfg, con, now)
+            if opened is not None:
+                return {"asia": opened}
         trade = open_trade(con)
         if not trade:
             return {"ok": True}
@@ -1174,6 +1275,11 @@ def watchdog_once(cfg, con, now):
         trade = open_trade(con)
         last = get_state(con, "last_price")
         retry_at = get_state(con, "close_retry_at") or 0
+        if trade and last and asia_mode(cfg) and local.hour * 60 + local.minute >= _minutes(cfg.get("asia_exit", "21:00")) \
+                and now.timestamp() >= retry_at \
+                and (not trade["broker_pos"] or trade["broker_pos"] != get_state(con, "carry_pos")):
+            close_trade(con, cfg, trade, last, "Asia plan day over", now)
+            trade = open_trade(con)
         if trade and last and not four_hour(cfg) and local.hour * 60 + local.minute >= _minutes(cfg["flat_by"]) \
                 and now.timestamp() >= retry_at and trade["broker_pos"] != get_state(con, "carry_pos"):
             close_trade(con, cfg, trade, last, "flat by close", now)
@@ -1265,7 +1371,8 @@ class Handler(BaseHTTPRequestHandler):
                                      "balance_gbp": balance(self.con, cfg),
                                      "day_pnl_gbp": day_pnl(self.con, now),
                                      "open_trade": dict(t) if t else None,
-                                     "stopped_today": stopped_today(self.con, now)})
+                                     "stopped_today": stopped_today(self.con, now),
+                                     "entry_mode": entry_mode(cfg), "asia": get_state(self.con, "asia")})
         if self.path.startswith("/events"):
             with LOCK:
                 rows = self.con.execute(

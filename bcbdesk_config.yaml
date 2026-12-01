@@ -10,7 +10,7 @@ london_hours: "07:00-16:30"    # UK time
 newyork_hours: "13:30-21:00"   # UK time
 flat_by: "21:45"               # UK time - any open trade is closed, nothing held overnight
 min_grade: C                   # C = take every swing flip (A or B = pickier)
-entry_mode: "LQ"                 # LQ = trade the BCB Liquidity Levels reversals on 5m (was "30M")
+entry_mode: "ASIA"                 # ASIA = one trade a day off the Asia range (LQ = liquidity lines, 30M = swing flips)
 mode: PAPER 
 broker: CTRADER
 live_trading: false            # only becomes true after you type "go live"
@@ -44,3 +44,11 @@ lq_min_stop_buffer_usd: 40   # ...but never closer than $0.50 past the wick
 lq_trade_fresh: true           # also trade fresh lows/highs that hold (the "F" marks)
 lq_strong_only: false          # true = only trade the "LQ" strong-pool sweeps
 lq_breakeven_at_next_line: true  # stop to break-even once price reaches the next line, then let it run
+
+# ---- ASIA mode (needs only the 1-minute price feed alert)
+asia_end: "07:00"              # Asia range = 00:00 to this time, UK
+asia_edge_pct: 20              # at 7am, if gold is in the top/bottom 20% of the range -> trade that way straight away
+asia_last_entry: "19:00"       # otherwise wait for the first break of the Asia high/low until this time
+asia_target_x: 1.0             # target = 1 x the Asia range past the broken edge
+asia_exit: "21:00"             # close whatever is left at this time
+asia_risk_pct: 5               # risk per trade, % of balance (stop = other side of the Asia range)
