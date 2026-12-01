@@ -40,7 +40,7 @@ daily_report_time: "21:30"     # UK time
 daily_profit_gbp: 500          # stop for the day once +£500 is banked
 margin_use_pct_4h: 50          # LQ uses 50% of the balance as margin (same as 30M/4H)
 lq_stop_buffer_atr: 0.5        # stop goes this far past the signal candle's wick (x 5m ATR)
-lq_min_stop_buffer_usd: 0.5    # ...but never closer than $0.50 past the wick
+lq_min_stop_buffer_usd: 40   # ...but never closer than $0.50 past the wick
 lq_trade_fresh: true           # also trade fresh lows/highs that hold (the "F" marks)
 lq_strong_only: false          # true = only trade the "LQ" strong-pool sweeps
 lq_breakeven_at_next_line: true  # stop to break-even once price reaches the next line, then let it run
